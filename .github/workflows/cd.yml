@@ -1,0 +1,221 @@
+name: CD
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Deployment environment
+        type: choice
+        options: [staging, production]
+        required: true
+      image_ref:
+        description: Published immutable tag (sha-<40 hex>, vX.Y.Z) or sha256 digest
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.event.workflow_run.head_branch == 'main' || startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    steps:
+      - name: Download the image artifact from the successful CI run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tested-api-image
+          path: ${{ runner.temp }}/image
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          run-id: ${{ github.event.workflow_run.id }}
+
+      - name: Load, tag and publish the tested image
+        id: publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_USER: ${{ github.actor }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          SOURCE_REF: ${{ github.event.workflow_run.head_branch }}
+          GH_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Unexpected source commit identifier" >&2
+            exit 1
+          fi
+          if [[ "$SOURCE_REF" != "main" && ! "$SOURCE_REF" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Only main and semantic version tags can be published" >&2
+            exit 1
+          fi
+
+          image="ghcr.io/${GH_OWNER,,}/ambulink-api"
+          docker load --input "$RUNNER_TEMP/image/ambulink-api.tar"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GH_USER" --password-stdin
+          docker tag ambulink-api:0.1.0 "$image:sha-$SOURCE_SHA"
+          docker push "$image:sha-$SOURCE_SHA" | tee "$RUNNER_TEMP/push-sha.log"
+          pushed_digest="$(sed -n 's/.*digest: \(sha256:[0-9a-f]*\).*/\1/p' "$RUNNER_TEMP/push-sha.log" | tail -n 1)"
+          [[ "$pushed_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Could not determine the immutable registry digest" >&2; exit 1; }
+          if [[ "$SOURCE_REF" != "main" ]]; then
+            docker tag ambulink-api:0.1.0 "$image:$SOURCE_REF"
+            docker push "$image:$SOURCE_REF"
+          fi
+          digest="$image@$pushed_digest"
+          {
+            echo '### Published tested API image'
+            echo "- Commit tag: \`$image:sha-$SOURCE_SHA\`"
+            if [[ "$SOURCE_REF" != "main" ]]; then echo "- Release tag: \`$image:$SOURCE_REF\`"; fi
+            echo "- Immutable digest: \`$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: ${{ inputs.target }}
+    concurrency:
+      group: ambulink-deploy-${{ inputs.target }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    env:
+      KUBECONFIG: ${{ runner.temp }}/ambulink-kubeconfig
+      KUBE_CONTEXT: ${{ vars.KUBE_CONTEXT }}
+      EXPECTED_CLUSTER_SERVER: ${{ vars.EXPECTED_CLUSTER_SERVER }}
+      API_SMOKE_URL: ${{ vars.API_SMOKE_URL }}
+      TARGET: ${{ inputs.target }}
+      IMAGE_INPUT: ${{ inputs.image_ref }}
+      GH_OWNER: ${{ github.repository_owner }}
+      PRODUCTION_APPROVALS_CONFIGURED: ${{ vars.PRODUCTION_APPROVALS_CONFIGURED }}
+    steps:
+      - name: Check out versioned manifests
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate target and image reference
+        run: |
+          set -euo pipefail
+          [[ "$TARGET" == "staging" || "$TARGET" == "production" ]] || { echo "Unsupported environment" >&2; exit 1; }
+          if [[ "$IMAGE_INPUT" =~ ^sha-[0-9a-f]{40}$ || "$IMAGE_INPUT" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            image="ghcr.io/${GH_OWNER,,}/ambulink-api:$IMAGE_INPUT"
+          elif [[ "$IMAGE_INPUT" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            image="ghcr.io/${GH_OWNER,,}/ambulink-api@$IMAGE_INPUT"
+          else
+            echo "Use a published sha-<40 hex>, vX.Y.Z, or sha256:<64 hex> reference" >&2
+            exit 1
+          fi
+          if [[ "$TARGET" == "production" && "$PRODUCTION_APPROVALS_CONFIGURED" != "true" ]]; then
+            echo "Set PRODUCTION_APPROVALS_CONFIGURED=true only after configuring required reviewers and branch restrictions on the production GitHub Environment" >&2
+            exit 1
+          fi
+          echo "IMAGE_CANDIDATE=$image" >> "$GITHUB_ENV"
+          echo "K8S_NAMESPACE=ambulink-$TARGET" >> "$GITHUB_ENV"
+          echo "K8S_OVERLAY=k8s/overlays/$TARGET" >> "$GITHUB_ENV"
+
+      - name: Resolve the requested image to an immutable digest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_USER: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GH_OWNER,,}/ambulink-api"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GH_USER" --password-stdin
+          docker pull "$IMAGE_CANDIDATE"
+          repo_digest="$(docker image inspect "$IMAGE_CANDIDATE" --format '{{index .RepoDigests 0}}')"
+          digest="${repo_digest##*@}"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Could not resolve the selected image to a registry digest" >&2; exit 1; }
+          FULL_IMAGE="$image@$digest"
+          echo "FULL_IMAGE=$FULL_IMAGE" >> "$GITHUB_ENV"
+          echo "Deployed image digest: \`$FULL_IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Configure external cluster credentials
+        env:
+          KUBE_CONFIG_B64: ${{ secrets.KUBE_CONFIG_B64 }}
+        run: |
+          set -euo pipefail
+          [[ -n "$KUBE_CONFIG_B64" ]] || { echo "KUBE_CONFIG_B64 is required in the selected GitHub Environment" >&2; exit 1; }
+          [[ -n "$KUBE_CONTEXT" && -n "$EXPECTED_CLUSTER_SERVER" ]] || { echo "KUBE_CONTEXT and EXPECTED_CLUSTER_SERVER environment variables are required" >&2; exit 1; }
+          umask 077
+          printf '%s' "$KUBE_CONFIG_B64" | base64 --decode > "$KUBECONFIG"
+          kubectl config use-context "$KUBE_CONTEXT"
+          actual_server="$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')"
+          [[ "$actual_server" == "$EXPECTED_CLUSTER_SERVER" ]] || { echo "Configured cluster server does not match the expected server" >&2; exit 1; }
+
+      - name: Check cluster identity and required configuration
+        run: |
+          set -euo pipefail
+          kubectl get namespace "$K8S_NAMESPACE" >/dev/null
+          kubectl -n "$K8S_NAMESPACE" get secret ambulink-db-secret >/dev/null
+          kubectl -n "$K8S_NAMESPACE" get secret ambulink-ghcr-pull >/dev/null
+          kubectl -n "$K8S_NAMESPACE" get configmap ambulink-db-ca >/dev/null
+          db_user_data="$(kubectl -n "$K8S_NAMESPACE" get secret ambulink-db-secret -o jsonpath='{.data.DB_USER}')"
+          db_password_data="$(kubectl -n "$K8S_NAMESPACE" get secret ambulink-db-secret -o jsonpath='{.data.DB_PASSWORD}')"
+          ca_data="$(kubectl -n "$K8S_NAMESPACE" get configmap ambulink-db-ca -o jsonpath='{.data.ca\.crt}')"
+          pull_secret_type="$(kubectl -n "$K8S_NAMESPACE" get secret ambulink-ghcr-pull -o jsonpath='{.type}')"
+          pull_secret_data="$(kubectl -n "$K8S_NAMESPACE" get secret ambulink-ghcr-pull -o jsonpath='{.data.\.dockerconfigjson}')"
+          [[ -n "$db_user_data" && -n "$db_password_data" && -n "$ca_data" && "$pull_secret_type" == "kubernetes.io/dockerconfigjson" && -n "$pull_secret_data" ]] || { echo "Database credentials, CA certificate, or GHCR pull secret data is missing or malformed" >&2; exit 1; }
+          db_host="$(kubectl -n "$K8S_NAMESPACE" get configmap ambulink-api-config -o jsonpath='{.data.DB_HOST}')"
+          db_sslmode="$(kubectl -n "$K8S_NAMESPACE" get configmap ambulink-api-config -o jsonpath='{.data.DB_SSLMODE}')"
+          db_ca_path="$(kubectl -n "$K8S_NAMESPACE" get configmap ambulink-api-config -o jsonpath='{.data.DB_SSLROOTCERT}')"
+          [[ -n "$db_host" && "$db_host" != *example.invalid* ]] || { echo "Replace the database endpoint placeholder before deployment" >&2; exit 1; }
+          [[ "$db_sslmode" == "verify-full" && "$db_ca_path" == "/etc/ssl/db-ca/ca.crt" ]] || { echo "Database TLS verification configuration is missing or unsafe" >&2; exit 1; }
+          if [[ "$TARGET" == "production" ]]; then
+            tls_type="$(kubectl -n "$K8S_NAMESPACE" get secret ambulink-api-tls -o jsonpath='{.type}')"
+            tls_cert="$(kubectl -n "$K8S_NAMESPACE" get secret ambulink-api-tls -o jsonpath='{.data.tls\.crt}')"
+            tls_key="$(kubectl -n "$K8S_NAMESPACE" get secret ambulink-api-tls -o jsonpath='{.data.tls\.key}')"
+            [[ "$tls_type" == "kubernetes.io/tls" && -n "$tls_cert" && -n "$tls_key" ]] || { echo "The production Ingress TLS secret is missing or malformed" >&2; exit 1; }
+            kubectl get --raw /apis/metrics.k8s.io/v1beta1/nodes >/dev/null
+          fi
+
+      - name: Render overlay with the requested immutable image
+        run: |
+          set -euo pipefail
+          kubectl kustomize "$K8S_OVERLAY" | python -c 'import os,sys; source=sys.stdin.read(); marker="ghcr.io/replace-me/ambulink-api:0.0.0"; count=source.count(marker); assert count == 1, f"expected one image marker, found {count}"; sys.stdout.write(source.replace(marker, os.environ["FULL_IMAGE"]))' > "$RUNNER_TEMP/ambulink.yaml"
+          grep -F "image: $FULL_IMAGE" "$RUNNER_TEMP/ambulink.yaml" >/dev/null
+          if [[ "$TARGET" == "production" ]]; then
+            if grep -Eq 'replace-with-installed-ingress-class|api\.ambulink\.example' "$RUNNER_TEMP/ambulink.yaml"; then
+              echo "Replace the production Ingress class and example host before deployment" >&2
+              exit 1
+            fi
+            ingress_class="$(awk '/ingressClassName:/ {print $2; exit}' "$RUNNER_TEMP/ambulink.yaml")"
+            [[ -n "$ingress_class" ]] || { echo "Production Ingress class is missing" >&2; exit 1; }
+            kubectl get ingressclass "$ingress_class" >/dev/null
+          fi
+
+      - name: Apply and wait for API rollout
+        run: |
+          set -euo pipefail
+          kubectl apply --dry-run=server -f "$RUNNER_TEMP/ambulink.yaml"
+          kubectl apply -f "$RUNNER_TEMP/ambulink.yaml"
+          kubectl -n "$K8S_NAMESPACE" rollout status deployment/ambulink-api --timeout=180s
+
+      - name: Run optional health smoke checks
+        if: env.API_SMOKE_URL != ''
+        run: |
+          set -euo pipefail
+          base="${API_SMOKE_URL%/}"
+          curl --fail --silent --show-error --retry 6 --retry-delay 5 --retry-connrefused "$base/health/live"
+          curl --fail --silent --show-error --retry 6 --retry-delay 5 --retry-connrefused "$base/health/ready"
+
+      - name: Report deployment diagnostics on failure
+        if: failure()
+        run: |
+          kubectl -n "${K8S_NAMESPACE:-ambulink-$TARGET}" get deployment,pods,service,hpa,pdb,ingress 2>&1 || true
+          kubectl -n "${K8S_NAMESPACE:-ambulink-$TARGET}" get events --sort-by=.lastTimestamp 2>&1 || true
+          kubectl -n "${K8S_NAMESPACE:-ambulink-$TARGET}" describe deployment ambulink-api 2>&1 || true
+          kubectl -n "${K8S_NAMESPACE:-ambulink-$TARGET}" logs -l app.kubernetes.io/name=ambulink-api --all-containers --tail=100 2>&1 || true

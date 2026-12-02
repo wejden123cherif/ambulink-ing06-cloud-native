@@ -1,0 +1,25 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ambulink-api
+  labels:
+    app.kubernetes.io/name: ambulink-api
+    app.kubernetes.io/part-of: ambulink
+    app.kubernetes.io/component: api
+spec:
+  ingressClassName: replace-with-installed-ingress-class
+  tls:
+    - hosts:
+        - api.ambulink.example
+      secretName: ambulink-api-tls
+  rules:
+    - host: api.ambulink.example
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ambulink-api
+                port:
+                  number: 80

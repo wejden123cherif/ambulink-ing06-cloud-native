@@ -1,0 +1,13 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ambulink-api
+  labels:
+    app.kubernetes.io/name: ambulink-api
+    app.kubernetes.io/part-of: ambulink
+    app.kubernetes.io/component: api
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ambulink-api

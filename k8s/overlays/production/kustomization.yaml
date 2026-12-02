@@ -1,0 +1,15 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ambulink-production
+resources:
+  - namespace.yaml
+  - ../../base
+  - hpa.yaml
+  - ingress.yaml
+  - pdb.yaml
+images:
+  - name: ambulink-api
+    newName: ghcr.io/replace-me/ambulink-api
+    newTag: 0.0.0
+patches:
+  - path: configmap-patch.yaml

@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ambulink-api-config
+data:
+  DB_HOST: staging-postgres.example.invalid
+  DB_SSLMODE: verify-full

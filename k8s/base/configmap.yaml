@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ambulink-api-config
+  labels:
+    app.kubernetes.io/name: ambulink-api
+    app.kubernetes.io/part-of: ambulink
+    app.kubernetes.io/component: api
+data:
+  DB_HOST: replace-with-managed-postgres-endpoint.example.invalid
+  DB_PORT: "5432"
+  DB_NAME: ambulink
+  DB_SSLMODE: verify-full
+  DB_SSLROOTCERT: /etc/ssl/db-ca/ca.crt

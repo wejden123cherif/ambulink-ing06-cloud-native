@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ambulink-production
+  labels:
+    app.kubernetes.io/name: ambulink
+    app.kubernetes.io/part-of: ambulink
+    app.kubernetes.io/environment: production
