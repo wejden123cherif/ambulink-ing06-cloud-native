@@ -201,7 +201,7 @@ jobs:
           scan-type: image
           image-ref: ${{ steps.image-identities.outputs.postgres_scan_ref }}
           scanners: vuln
-          severity: HIGH,CRITICAL
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
           format: json
           output: ${{ runner.temp }}/trivy-postgres.json
           exit-code: "0"
@@ -214,7 +214,7 @@ jobs:
           scan-type: image
           image-ref: ${{ steps.image-identities.outputs.api_scan_ref }}
           scanners: vuln
-          severity: HIGH,CRITICAL
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
           format: json
           output: ${{ runner.temp }}/trivy-api.json
           exit-code: "0"
@@ -226,7 +226,7 @@ jobs:
           scan-type: image
           image-ref: python:3.12-slim-bookworm
           scanners: vuln
-          severity: HIGH,CRITICAL
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
           format: json
           output: ${{ runner.temp }}/trivy-bookworm.json
           exit-code: "0"
@@ -238,7 +238,7 @@ jobs:
           scan-type: image
           image-ref: python:3.12-slim-trixie
           scanners: vuln
-          severity: HIGH,CRITICAL
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
           format: json
           output: ${{ runner.temp }}/trivy-trixie.json
           exit-code: "0"
@@ -261,7 +261,7 @@ jobs:
                   "trivy-trixie.json": "Python 3.12 Trixie",
               }[path.rsplit("/", 1)[-1]]
               findings = [finding for result in report.get("Results", []) or [] for finding in result.get("Vulnerabilities") or []]
-              for severity in ("CRITICAL", "HIGH"):
+              for severity in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"):
                   matching = [finding for finding in findings if finding.get("Severity") == severity]
                   fixed = sum(bool(finding.get("FixedVersion")) for finding in matching)
                   summary.append(f"| {image} | {severity} | {fixed} | {len(matching) - fixed} |")
