@@ -1,21 +1,71 @@
 # Plan de déploiement — ING-06 | AmbuLink
 
-**Plateforme cloud-native pour une flotte de 500+ ambulances**
+*Plateforme cloud-native pour une flotte de 500+ ambulances*
 
-## 1. Environnements et déploiement continu
+### Architecture de déploiement proposée
 
-Docker Compose sert au développement local avec PostgreSQL et des données fictives. Kustomize décrit staging et production comme environnements de référence; aucune infrastructure cloud ni aucun cluster n'est provisionné. GitHub Actions est configuré pour valider Compose, tester l'API, vérifier les manifests et scanner les vulnérabilités critiques. Après un workflow réussi sur `main` ou une version autorisée, le workflow CD peut publier l'image testée dans GHCR avec tags commit/version et digest. Le déploiement est manuel, d'abord en staging puis en production protégée par approbation. Les rollouts sont progressifs; rollback si le schéma DB reste compatible. Secrets, accès cluster, TLS et PostgreSQL sont externes. Ces workflows n'ont pas été exécutés dans l'environnement de revue.
+```mermaid
+flowchart TB
+  A[500+ ambulances connectées<br/>HTTPS · retries · buffer local] --> LB[Load balancer / Ingress]
+  LB --> S[Service ClusterIP]
 
-## 2. Mise à l’échelle et résilience
+  subgraph K8S["Kubernetes managé — architecture proposée"]
+    subgraph Z1["Zone de disponibilité 1"]
+      P1[API 1 · Pod]
+      P2[API 2 · Pod]
+    end
+    subgraph Z2["Zone de disponibilité 2"]
+      P3[API 3 · Pod]
+      P4[API 4 · Pod]
+    end
+    S --> P1
+    S --> P2
+    S --> P3
+    S --> P4
+    H[HPA · PDB · sondes de santé]
+    P1 -.-> H
+    P2 -.-> H
+    P3 -.-> H
+    P4 -.-> H
+  end
 
-FastAPI sans état passe par un Service `ClusterIP` et un Ingress externe. HPA production: 2–10 réplicas, cible CPU 70 %; Metrics Server requis. PDB `maxUnavailable: 1` et anti-affinité préférée soutiennent la distribution; ils ne garantissent pas la haute disponibilité sur un seul nœud. Liveness et readiness sont séparées, readiness vérifiant PostgreSQL. Prévoir PostgreSQL managé HA et pool de connexions. 500 ambulances à un rapport toutes les 10 s représentent 50 requêtes/s en moyenne, hypothèse de charge: le registre actuel n’ingère pas de télémétrie. Requests 250m/128Mi, limites 1 CPU/512Mi, HPA et pics sont des hypothèses à valider par essais.
+  P1 --> POOL[Pooling de connexions]
+  P2 --> POOL
+  P3 --> POOL
+  P4 --> POOL
+  POOL --> DB[(PostgreSQL managé<br/>Primaire · Standby)]
+  DB --> BK[Sauvegardes chiffrées · PITR]
+  P1 -. métriques .-> MON[Prometheus · Grafana]
+```
 
-## 3. Supervision et sécurité
+*Architecture de production proposée, non déployée; les quatre pods illustrent une répartition possible. PostgreSQL, pooling, monitoring, sauvegardes et réplication nécessitent des services et une configuration externes.*
 
-L’API expose `/health/live`, `/health/ready` et des métriques Prometheus protégées par Bearer sur `/metrics`. Prometheus/Grafana, logs centralisés et alertes restent proposés. Suivre latence p95, erreurs HTTP et saturation DB avec seuils actionnables. Les conteneurs sont non-root, read-only et sans capacités; limiter Secrets/RBAC, segmenter les réseaux et vérifier TLS vers PostgreSQL. Trivy scanne les vulnérabilités critiques en CI. Aucune NetworkPolicy n’est activée avant de connaître CIDR DB, Ingress, DNS et accès de supervision; un CNI compatible est requis.
+### 01 — Environnements et déploiement continu
 
-## 4. Sauvegardes et reprise d’activité
+Le développement repose sur Docker Compose, avec une API FastAPI conteneurisée via un Dockerfile multi-stage et PostgreSQL. Les manifestes Kubernetes structurés avec Kustomize définissent des environnements distincts de préproduction et de production.
 
-Des scripts Bash locaux sauvegardent et restaurent PostgreSQL; ils ne constituent pas une sauvegarde externe. Proposer backups managés chiffrés, PITR, rétention 30 jours et exercices périodiques de restauration. RPO 15 min et RTO 60 min sont des objectifs à valider, non des résultats mesurés.
+Les workflows GitHub Actions sont configurés pour valider les configurations, exécuter les tests d'intégration et analyser les vulnérabilités. Après validation, les images sont destinées à être publiées dans GHCR et identifiées par un digest immuable. La promotion vers la production nécessite une validation en préproduction et une approbation. Les mises à jour progressives, le rollback et les migrations de schéma rétrocompatibles réduisent les risques d'interruption. Les secrets sont externalisés et les communications sécurisées par TLS. Les workflows restent à exécuter dans GitHub.
 
-**État:** Compose, tests et scripts locaux, métriques, workflows CI/CD et manifests Kubernetes de référence sont présents dans le dépôt. GHCR, cluster, secrets, TLS et authentification restent à configurer; aucune infrastructure cloud n'est provisionnée. PostgreSQL managé, monitoring centralisé, sauvegardes/PITR et objectifs de reprise sont proposés; aucune performance, disponibilité ou restauration n’a été mesurée.
+### 02 — Mise à l'échelle et résilience
+
+Dans l'architecture cible, l'API stateless serait déployée derrière un Ingress et un Service Kubernetes. Le HPA ajuste initialement le nombre de réplicas de 2 à 10, avec une cible CPU de 70 %. Le PDB, les sondes de santé et la répartition des pods sur plusieurs nœuds et zones de disponibilité renforceraient la résilience; cette distribution multi-zone devra être configurée et vérifiée sur le cluster.
+
+Pour 500 ambulances transmettant une requête toutes les 10 secondes, la charge théorique est de 50 requêtes/s en moyenne, avec un scénario de pointe à 150 requêtes/s. Des tests de charge permettront d'ajuster les ressources et l'autoscaling.
+
+PostgreSQL managé à haute disponibilité et le pooling de connexions sont proposés. Pour une future ingestion de télémétrie, la mise en mémoire tampon côté client, les retries progressifs et l'idempotence permettront de mieux gérer les interruptions de connectivité.
+
+### 03 — Supervision et sécurité
+
+La supervision cible s'appuie sur Prometheus, Grafana et la centralisation des logs. L'API fournit des sondes de santé et des métriques protégées. Les indicateurs prioritaires sont la disponibilité, la latence p95, les erreurs HTTP et la saturation des ressources et connexions PostgreSQL.
+
+Les objectifs initiaux proposés sont une disponibilité de 99,9 %, une latence p95 inférieure à 300 ms et un taux d'erreurs serveur inférieur à 1 %. La sécurité repose sur les conteneurs non-root, le moindre privilège, la segmentation réseau, RBAC et l'analyse des vulnérabilités avec Trivy.
+
+### 04 — Sauvegardes et reprise d'activité
+
+Les scripts locaux illustrent les procédures de sauvegarde et de restauration PostgreSQL. En production, des sauvegardes automatisées, chiffrées et externalisées, une rétention de 30 jours et la restauration à un instant donné (PITR) sont proposées.
+
+Des exercices réguliers de restauration permettront de valider un RPO initial de 15 minutes et un RTO de 60 minutes.
+
+---
+
+**Périmètre :** infrastructure locale, tests, métriques, workflows CI/CD et manifestes Kubernetes de référence. Le provisionnement cloud, les performances, les objectifs de disponibilité et la reprise d'activité restent à valider. Toutes les données utilisées sont fictives.
