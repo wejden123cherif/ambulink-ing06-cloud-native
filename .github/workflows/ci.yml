@@ -153,11 +153,12 @@ jobs:
           docker compose exec -T db sh -ec 'createdb --username "$POSTGRES_USER" ambulink_restore_check'
           cleanup_restore_db() {
             docker compose exec -T db sh -ec 'dropdb --if-exists --username "$POSTGRES_USER" ambulink_restore_check' >/dev/null || true
+            docker compose exec -T db rm -f /tmp/ambulink_restore_check.dump >/dev/null 2>&1 || true
           }
+          docker compose cp "$backup_file" db:/tmp/ambulink_restore_check.dump
           trap cleanup_restore_db EXIT
           docker compose exec -T db sh -ec \
-            'PGPASSWORD="$POSTGRES_PASSWORD" pg_restore --exit-on-error --single-transaction --no-owner --no-privileges --host=127.0.0.1 --username="$POSTGRES_USER" --dbname=ambulink_restore_check -' \
-            < "$backup_file"
+            'PGPASSWORD="$POSTGRES_PASSWORD" pg_restore --exit-on-error --single-transaction --no-owner --no-privileges --host=127.0.0.1 --username="$POSTGRES_USER" --dbname=ambulink_restore_check /tmp/ambulink_restore_check.dump'
           restored_count="$(docker compose exec -T db sh -ec \
             'psql --no-psqlrc --tuples-only --no-align --username "$POSTGRES_USER" --dbname ambulink_restore_check --command "SELECT count(*) FROM ambulances"')"
           [[ "$restored_count" -ge 5 ]]
@@ -300,6 +301,17 @@ jobs:
                   if finding.get("Severity") == "CRITICAL"
               ]
               print(f"{name}: {len(critical)} Critical vulnerabilities")
+              for finding in critical:
+                  print(
+                      "  "
+                      + str(finding.get("VulnerabilityID", "unknown"))
+                      + " package="
+                      + str(finding.get("PkgName", "unknown"))
+                      + " installed="
+                      + str(finding.get("InstalledVersion", "unknown"))
+                      + " fixed="
+                      + str(finding.get("FixedVersion", "none"))
+                  )
               if critical:
                   failures.append(f"{name} image violates the zero-Critical policy")
           if failures:
