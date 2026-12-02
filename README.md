@@ -101,12 +101,13 @@ Les enregistrements contiennent `id`, `code`, `status`, `zone` et `created_at`. 
 - Image multi-stage: dépendances installées dans un environnement virtuel copié dans l'étape runtime; cache BuildKit pour pip; `pip check` pendant le build.
 - Exécution avec UID/GID non-root `10001`, système de fichiers racine en lecture seule, `/tmp` temporaire, toutes les capacités retirées et `no-new-privileges` dans Compose.
 - PostgreSQL n'est accessible que depuis le réseau backend; ses identifiants sont injectés par variables d'environnement et ne sont pas codés dans l'application.
+- L'image PostgreSQL Compose est construite depuis le digest multi-architecture officiel `postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d` (PostgreSQL 16.16, Alpine 3.24). Le binaire officiel `gosu` embarque Go stdlib 1.24.6, signalé notamment pour `CVE-2025-68121`; il est remplacé par le paquet Alpine officiel `su-exec=0.3-r0`, compatible avec l'appel de changement d'utilisateur de l'entrypoint PostgreSQL et sans dépendance Go. Le Dockerfile teste le passage à l'utilisateur `postgres` (UID/GID 70).
 - `.gitignore` et `.dockerignore` excluent les fichiers `.env*` locaux, caches, sauvegardes et fichiers sans utilité pour la construction. `.env.example` reste versionnable et fictif.
 - `PYTHON_IMAGE` est un argument global partagé par les deux étapes du Dockerfile. Son défaut actuel est `python:3.12-slim-trixie`, choisi comme candidat récent de la ligne Python 3.12. Ce choix reste provisoire: les scans comparatifs requis n'ont pas été exécutés dans l'environnement de travail.
 
 Les routes du registre restent volontairement sans authentification pour cette preuve de concept locale et ses données fictives. Avant toute exposition réelle, ajouter une authentification par fournisseur d'identité, autorisation RBAC, limitation de débit, HTTPS avec gestion des certificats, gestionnaire externe de secrets, accès Prometheus restreint, rôle PostgreSQL aux privilèges minimaux et NetworkPolicies après définition des flux réseau et confirmation du support CNI. Ces contrôles de production ne sont pas implémentés ici.
 
-Pour comparer les bases, auditer les dépendances et scanner les images (avec Docker Engine actif et Trivy installé):
+Pour comparer les variantes officielles, auditer les dépendances et scanner les images (Docker Scout ou Trivy, Docker Engine actif):
 
 ```bash
 docker pull python:3.12-slim-bookworm
@@ -115,11 +116,25 @@ trivy image python:3.12-slim-bookworm
 trivy image python:3.12-slim-trixie
 trivy fs --scanners vuln .
 docker compose build api
+docker compose build db
 trivy image ambulink-api:0.1.0
-trivy image postgres:16-alpine
+docker compose up --detach --no-build --wait
+db_container="$(docker compose ps -q db)"
+db_image="$(docker inspect --format '{{.Config.Image}}' "$db_container")"
+trivy image "$db_image"
 ```
 
-Examiner les quatre niveaux de sévérité, la disponibilité des corrections et la taille sur la même architecture. Le scan doit couvrir l'image finale, y compris les paquets Python, ainsi que l'image PostgreSQL. Ne pas interpréter l'absence de résultat comme une absence de vulnérabilités.
+Comparaison Docker Scout des images officielles du registre, linux/amd64, le 2 décembre 2026 (les tags ont été résolus au scan; les tailles sont celles du rapport Scout):
+
+| Image officielle PostgreSQL 16 | Digest linux/amd64 (préfixe) | Critiques | Hautes | Moyennes | Faibles | Taille |
+|---|---|---:|---:|---:|---:|---:|
+| `postgres:16-alpine` (16.16, Alpine 3.24) | `9d9e487c1bd6` | 4 | 42 | 0 | 0 | 116 MB |
+| `postgres:16-trixie` | `e8a7960781a4` | 4 | 30 | 0 | 0 | 166 MB |
+| `postgres:16-bookworm` | `d755a91aff87` | 4 | 49 | 0 | 0 | 161 MB |
+
+Les trois variantes contiennent le même binaire `gosu` construit avec Go stdlib 1.24.6: un changement de distribution seul ne corrige donc pas le problème. Alpine est retenue pour sa taille et son nombre de vulnérabilités hautes plus faible que Bookworm; `su-exec` supprime le binaire Go vulnérable au lieu d'ignorer les CVE. Le digest complet du manifeste multi-architecture Alpine est épinglé dans `database/Dockerfile`. Les chiffres ci-dessus décrivent les images officielles candidates, pas l'image dérivée finale. Le scan final de celle-ci et de l'API reste soumis à la prochaine exécution CI; aucun résultat final n'est présumé.
+
+Examiner les quatre niveaux de sévérité et la disponibilité des corrections. Le scan CI porte sur l'identité exacte de chaque image des conteneurs Compose qui ont exécuté les tests d'intégration. Ne pas interpréter l'absence de résultat comme une absence de vulnérabilités.
 
 ## Tests et CI/CD
 
@@ -130,7 +145,7 @@ $env:BASE_URL = 'http://127.0.0.1:8000'
 python -m unittest discover -s tests -v
 ```
 
-Le workflow CI configure un environnement Compose isolé, valide la configuration et les overlays avec Kubeconform strict (binaire précompilé, archive contrôlée par SHA-256), construit l'image API une fois, attend l'état sain des services et lance les tests HTTP. Il exerce aussi la liveness/readiness pendant un arrêt DB, vérifie la reprise et la persistance, compare les niveaux CRITICAL/HIGH des images de base Python Bookworm/Trixie, de l'image API finale et de PostgreSQL, conserve les portes CRITICAL pour l'API et PostgreSQL et publie les nombres avec/sans correctif dans le résumé. Les tailles des images sont également reportées. Il téléverse l'image exacte testée et tente toujours le nettoyage. Les résultats doivent être lus dans chaque exécution GitHub Actions; les scans ne sont pas déclarés propres sans résultat réel.
+Le workflow CI configure un environnement Compose isolé, valide la configuration et les overlays avec Kubeconform strict (binaire précompilé, archive contrôlée par SHA-256), construit une fois les images API et PostgreSQL dérivée, attend l'état sain des services et lance les tests HTTP. Il exerce aussi la liveness/readiness pendant un arrêt DB, vérifie la reprise, la persistance et la restauration d'une sauvegarde vers une base temporaire. Il résout l'identité des conteneurs Compose testés et scanne les mêmes images avec Trivy. Les deux scans s'exécutent même si l'un échoue; une étape finale vérifie les rapports, rejette toute erreur de scan et conserve la porte zéro CRITICAL. Les nombres avec/sans correctif et tailles d'images sont publiés dans le résumé. CI est également lançable manuellement depuis Actions; CD ne publie que si CI réussit sur un push de confiance. Les résultats définitifs de l'image dérivée doivent être lus dans l'exécution GitHub Actions de cette correction.
 
 Le workflow CD publie l'artefact testé vers GHCR après une CI réussie issue d'un push de confiance sur `main` ou un tag sémantique de version; il ne reconstruit pas l'image. Le déploiement Kubernetes est manuel (`workflow_dispatch`), résout la référence publiée en digest, et injecte les variables non sensibles de l'environnement dans un rendu temporaire Kustomize avec patches JSON structurés. Les secrets, TLS, DB et configuration ingress sont validés avant application. Promouvoir le même digest après validation staging vers production. Les protections GitHub Environment et les prérequis de cluster sont nécessaires; la configuration ne prouve ni publication ni déploiement effectif.
 
@@ -149,11 +164,10 @@ Les scripts Bash `scripts/backup.sh` et `scripts/restore.sh` utilisent `pg_dump`
 ## État, validations et limites
 
 - **Implémenté dans les fichiers:** API, initialisation SQL fictive, Compose, Dockerfile multi-stage, tests d'intégration, scripts, manifests Kustomize, workflows CI/CD et documentation.
-- **Validation locale de cette correction:** SHA-256 du manifeste officiel `CHECKSUMS` vérifié contre le digest publié par GitHub; ZIP Windows officiel vérifié; rendu Kustomize temporaire configuré pour staging et production et validation Kubeconform strict 1.31 réussis (4 et 7 ressources valides). `py_compile` du générateur de patches réussi.
-- **Non exécuté localement:** build et démarrage Compose, tests d'intégration/résilience, scans Trivy et restauration, car le daemon Docker/Trivy ne sont pas disponibles dans l'environnement. Le dry-run serveur Kubernetes et un déploiement réel nécessitent les clusters et variables de l'environnement.
-- **Résultats sécurité:** aucun décompte actuel de vulnérabilités ou taille d'image n'est disponible; CI publiera les compteurs CRITICAL/HIGH avec disponibilité des correctifs pour l'image API testée et PostgreSQL. Le choix Trixie reste à confirmer par comparaison réelle avec Bookworm.
-- **Actions distantes:** `f0d3c47` a été poussé sur `main`, mais GitHub ne rapportait aucune exécution ni aucun check pour ce commit au dernier contrôle. La dernière CI visible concerne `2101a75` et a échoué à l'ancien `go install` parce que Kubeconform v0.8.0 exige Go 1.26 alors que le workflow utilisait Go 1.24 ([exécution précédente](https://github.com/wejden123cherif/ambulink-ing06-cloud-native/actions/runs/46934524054)). Aucun nouveau build, scan, test CI ou publication GHCR n'est donc confirmé.
-- **Vulnérabilités:** le résultat de 19 vulnérabilités HIGH dans Bookworm a été rapporté précédemment par Docker DX, mais n'a pas pu être reproduit ici. Aucun décompte comparable pour Trixie, l'image API finale ou PostgreSQL n'est disponible; la sélection de Trixie doit donc être confirmée par scan.
+- **Validation locale de cette correction:** Docker Scout a comparé les images officielles PostgreSQL 16 sur linux/amd64 le 2 décembre 2026; détails des comptes ci-dessus. Le paquet Alpine `su-exec=0.3-r0` a été installé et exécuté directement avec l'utilisateur PostgreSQL (UID/GID 70). Les images API et DB ont été construites; les deux conteneurs Compose isolés sont sains; les 7 tests HTTP réussissent; l'arrêt DB donne liveness 200/readiness 503, puis la readiness revient et le record demeure après recréation du conteneur. Une archive custom-format a été restaurée dans une base temporaire: 10 enregistrements restaurés, dont `AMB-CI-RECOVERY`. La taille Docker locale de l'image PostgreSQL dérivée est 294 732 367 octets.
+- **Limites de validation locale:** Trivy n'est pas installé et le téléchargement de sa base de vulnérabilités a été interrompu à cause du débit réseau; Docker Scout n'a pas pu indexer une copie locale faute d'espace disque. Les scans officiels candidats ci-dessus ont été exécutés depuis le registre par Docker Scout; seul le prochain scan Trivy CI peut confirmer le résultat de l'image dérivée et de l'API.
+- **Résultats sécurité:** les trois tags officiels PostgreSQL avaient 4 CRITICAL chacun, liés au `gosu` / Go stdlib 1.24.6, et les comptes HIGH indiqués dans le tableau. La CI rapporte séparément les résultats réels de l'image dérivée et de l'API avec disponibilité des correctifs; aucun résultat final n'est présumé ici.
+- **Actions distantes précédentes:** la dernière CI sur `f0d3c47` a réussi les validations Kubernetes, les tests HTTP, la panne/reprise DB et la persistance, puis échoué au contrôle CRITICAL de l'image PostgreSQL officielle. La nouvelle exécution CI doit confirmer le build, la restauration, les scans et la porte finale de cette correction avant toute publication GHCR.
 - **À valider avant usage réel:** versions/digests d'images, audit complet des dépendances transitives, résultats de scan, capacités du cluster, TLS/secrets, sauvegarde/restauration et charge attendue. Les hypothèses de disponibilité et de performance ne sont pas mesurées.
 
 ## Structure du dépôt

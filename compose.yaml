@@ -53,7 +53,10 @@ services:
       - backend
 
   db:
-    image: postgres:16-alpine
+    image: ambulink-postgres:16.16-alpine3.24
+    build:
+      context: .
+      dockerfile: database/Dockerfile
     environment:
       POSTGRES_DB: ${DB_NAME:?Set DB_NAME in .env}
       POSTGRES_USER: ${DB_USER:?Set DB_USER in .env}

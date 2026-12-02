@@ -6,6 +6,7 @@ on:
     tags: ["v*.*.*"]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -85,8 +86,8 @@ jobs:
             "$RUNNER_TEMP/k8s-rendered/staging.yaml" \
             "$RUNNER_TEMP/k8s-rendered/production.yaml"
 
-      - name: Build API runtime image once
-        run: docker compose build api
+      - name: Build API and PostgreSQL runtime images once
+        run: docker compose build api db
 
       - name: Start services without rebuilding and wait for health
         run: docker compose up --detach --no-build --wait --wait-timeout 120
@@ -143,46 +144,78 @@ jobs:
           PY
           trap - EXIT
 
-      - name: Scan PostgreSQL image for critical vulnerabilities
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: image
-          image-ref: postgres:16-alpine
-          scanners: vuln
-          severity: CRITICAL
-          exit-code: "1"
+      - name: Verify PostgreSQL backup and restore compatibility
+        run: |
+          set -euo pipefail
+          bash scripts/backup.sh
+          backup_file="$(find backups -maxdepth 1 -type f -name 'ambulink_*.dump' -print -quit)"
+          [[ -n "$backup_file" && -s "$backup_file" ]]
+          docker compose exec -T db sh -ec 'createdb --username "$POSTGRES_USER" ambulink_restore_check'
+          cleanup_restore_db() {
+            docker compose exec -T db sh -ec 'dropdb --if-exists --username "$POSTGRES_USER" ambulink_restore_check' >/dev/null || true
+          }
+          trap cleanup_restore_db EXIT
+          docker compose exec -T db sh -ec \
+            'PGPASSWORD="$POSTGRES_PASSWORD" pg_restore --exit-on-error --single-transaction --no-owner --no-privileges --host=127.0.0.1 --username="$POSTGRES_USER" --dbname=ambulink_restore_check -' \
+            < "$backup_file"
+          restored_count="$(docker compose exec -T db sh -ec \
+            'psql --no-psqlrc --tuples-only --no-align --username "$POSTGRES_USER" --dbname ambulink_restore_check --command "SELECT count(*) FROM ambulances"')"
+          [[ "$restored_count" -ge 5 ]]
+          echo "Restored fictitious ambulance records into a temporary database: $restored_count"
+          trap - EXIT
+          cleanup_restore_db
 
-      - name: Scan API image for critical vulnerabilities
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: image
-          image-ref: ambulink-api:0.1.0
-          scanners: vuln
-          severity: CRITICAL
-          exit-code: "1"
-
-      - name: Report API HIGH and CRITICAL vulnerabilities
+      - name: Resolve exact Compose image identities for security scans
         if: always()
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: image
-          image-ref: ambulink-api:0.1.0
-          scanners: vuln
-          severity: HIGH,CRITICAL
-          format: json
-          output: ${{ runner.temp }}/trivy-api.json
-          exit-code: "0"
+        id: image-identities
+        run: |
+          set -euo pipefail
+          resolve_image() {
+            service="$1"
+            scan_name="$2"
+            container="$(docker compose ps -q "$service")"
+            [[ -n "$container" ]] || { echo "No running container for Compose service $service" >&2; return 1; }
+            configured_ref="$(docker compose config --format json | python -c 'import json,sys; print(json.load(sys.stdin)["services"][sys.argv[1]]["image"])' "$service")"
+            container_ref="$(docker inspect --format '{{.Config.Image}}' "$container")"
+            container_id="$(docker inspect --format '{{.Image}}' "$container")"
+            configured_id="$(docker image inspect --format '{{.Id}}' "$configured_ref")"
+            [[ "$container_ref" == "$configured_ref" && "$container_id" == "$configured_id" ]] || {
+              echo "Compose service $service is not running the configured image identity" >&2
+              return 1
+            }
+            scan_ref="ambulink-ci/${scan_name}-tested:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            docker tag "$container_id" "$scan_ref"
+            echo "${scan_name}_scan_ref=$scan_ref" >> "$GITHUB_OUTPUT"
+            echo "${scan_name}_image_ref=$configured_ref" >> "$GITHUB_OUTPUT"
+            echo "${scan_name} tested image: $configured_ref ($container_id)"
+          }
+          resolve_image db postgres
+          resolve_image api api
 
-      - name: Report PostgreSQL HIGH and CRITICAL vulnerabilities
+      - name: Scan tested PostgreSQL image
         if: always()
+        id: scan-postgres
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: postgres:16-alpine
+          image-ref: ${{ steps.image-identities.outputs.postgres_scan_ref }}
           scanners: vuln
           severity: HIGH,CRITICAL
           format: json
           output: ${{ runner.temp }}/trivy-postgres.json
+          exit-code: "0"
+
+      - name: Scan tested API image
+        if: always()
+        id: scan-api
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.image-identities.outputs.api_scan_ref }}
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          format: json
+          output: ${{ runner.temp }}/trivy-api.json
           exit-code: "0"
 
       - name: Compare Python Bookworm base vulnerabilities
@@ -236,13 +269,55 @@ jobs:
           print("\n".join(summary))
           PY
 
+      - name: Enforce image vulnerability gate
+        if: always()
+        env:
+          POSTGRES_SCAN_OUTCOME: ${{ steps.scan-postgres.outcome }}
+          API_SCAN_OUTCOME: ${{ steps.scan-api.outcome }}
+        run: |
+          python - "${{ runner.temp }}/trivy-postgres.json" "${{ runner.temp }}/trivy-api.json" <<'PY'
+          import json
+          import os
+          import sys
+          failures = []
+          for name, outcome, path in (
+              ("PostgreSQL", os.environ.get("POSTGRES_SCAN_OUTCOME"), sys.argv[1]),
+              ("API", os.environ.get("API_SCAN_OUTCOME"), sys.argv[2]),
+          ):
+              if outcome != "success":
+                  failures.append(f"{name} Trivy scan did not complete successfully ({outcome})")
+                  continue
+              try:
+                  with open(path, encoding="utf-8") as report_file:
+                      report = json.load(report_file)
+              except (OSError, json.JSONDecodeError) as error:
+                  failures.append(f"{name} Trivy report is missing or invalid: {error}")
+                  continue
+              critical = [
+                  finding
+                  for result in report.get("Results", []) or []
+                  for finding in result.get("Vulnerabilities") or []
+                  if finding.get("Severity") == "CRITICAL"
+              ]
+              print(f"{name}: {len(critical)} Critical vulnerabilities")
+              if critical:
+                  failures.append(f"{name} image violates the zero-Critical policy")
+          if failures:
+              raise SystemExit("Image security gate failed: " + "; ".join(failures))
+          print("Image security gate passed: both scans succeeded with no Critical findings.")
+          PY
+
       - name: Report image size and container resource use
         if: always()
         run: |
           docker image inspect ambulink-api:0.1.0 --format 'API image size: {{.Size}} bytes' || true
           docker image inspect python:3.12-slim-bookworm --format 'Python Bookworm image size: {{.Size}} bytes' || true
           docker image inspect python:3.12-slim-trixie --format 'Python Trixie image size: {{.Size}} bytes' || true
-          docker image inspect postgres:16-alpine --format 'PostgreSQL image size: {{.Size}} bytes' || true
+          db_container="$(docker compose ps -q db)"
+          if [[ -n "$db_container" ]]; then
+            db_image="$(docker inspect --format '{{.Config.Image}}' "$db_container")"
+            docker image inspect "$db_image" --format "PostgreSQL image ($db_image) size: {{.Size}} bytes" || true
+          fi
           docker compose stats --no-stream || true
 
       - name: Save the tested image for trusted publish runs
@@ -268,4 +343,5 @@ jobs:
           cleanup_status=0
           docker compose down --volumes --remove-orphans || cleanup_status=$?
           rm -f .env.ci
+          rm -f backups/ambulink_*.dump
           exit "$cleanup_status"
