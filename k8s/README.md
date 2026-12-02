@@ -28,13 +28,42 @@ kubectl kustomize k8s/overlays/staging
 kubectl kustomize k8s/overlays/production
 ```
 
-CI exécute ces rendus puis Kubeconform strict (Kubernetes 1.31). Pour reproduire localement dans PowerShell avec Go 1.24 ou supérieur:
+CI télécharge le binaire précompilé officiel de Kubeconform v0.8.0 et valide strictement les deux rendus avec les schémas Kubernetes 1.31. Go n'est pas nécessaire. Les instructions ci-dessous installent le binaire officiel selon la plateforme; vérifiez son SHA-256 avant de l'exécuter.
+
+### Installation de Kubeconform v0.8.0
+
+Windows x64, dans PowerShell:
 
 ```powershell
-go install github.com/yannh/kubeconform/cmd/kubeconform@v0.8.0
-$goBin = go env GOBIN
-if (-not $goBin) { $goBin = Join-Path (go env GOPATH) 'bin' }
-$env:PATH = "$goBin;$env:PATH"
+New-Item -ItemType Directory -Force "$HOME\bin" | Out-Null
+Invoke-WebRequest "https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-windows-amd64.zip" -OutFile "$env:TEMP\kubeconform.zip"
+$expected = "e3f56102bcf4f50b034a567e2482a1c5330799983ddd655952310211aef73d93"
+$actual = (Get-FileHash "$env:TEMP\kubeconform.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actual -ne $expected) { throw "Kubeconform archive SHA-256 mismatch: $actual" }
+Expand-Archive "$env:TEMP\kubeconform.zip" -DestinationPath "$env:TEMP\kubeconform" -Force
+Copy-Item "$env:TEMP\kubeconform\kubeconform.exe" "$HOME\bin\kubeconform.exe" -Force
+$env:PATH = "$HOME\bin;$env:PATH"
+kubeconform -v
+```
+
+Linux x86_64, from a shell with `curl`, `sha256sum`, and `tar`:
+
+```sh
+mkdir -p "$HOME/.local/bin" "$HOME/.cache/kubeconform"
+cd "$HOME/.cache/kubeconform"
+curl -fsSLO https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz
+curl -fsSLO https://github.com/yannh/kubeconform/releases/download/v0.8.0/CHECKSUMS
+printf '235fc6d8801ca0b6dba3ff3d49b8751e27c7ec92f4414fe052b283ec50cca0af  CHECKSUMS\n' | sha256sum --check
+grep '  kubeconform-linux-amd64.tar.gz$' CHECKSUMS | sha256sum --check
+tar -xzf kubeconform-linux-amd64.tar.gz kubeconform
+install -m 0755 kubeconform "$HOME/.local/bin/kubeconform"
+export PATH="$HOME/.local/bin:$PATH"
+kubeconform -v
+```
+
+Render and validate both overlays locally:
+
+```powershell
 kubectl kustomize k8s/overlays/staging | kubeconform -strict -summary -kubernetes-version 1.31.0
 kubectl kustomize k8s/overlays/production | kubeconform -strict -summary -kubernetes-version 1.31.0
 ```
@@ -50,14 +79,23 @@ Aucun contexte Kubernetes n’est configuré dans l’environnement de développ
 
 ## Configuration externe requise
 
+Pour le workflow CD manuel, définir ces variables dans les GitHub Environments `staging` et `production` (les valeurs DB et réseau restent hors du dépôt):
+
+- `DB_HOST`, `DB_PORT`, `DB_NAME`: endpoint et paramètres non sensibles de PostgreSQL;
+- `DB_SSLMODE=verify-full`, `DB_SSLROOTCERT=/etc/ssl/db-ca/ca.crt`: configuration TLS exigée;
+- en production, `INGRESS_HOST` et `INGRESS_CLASS_NAME`: DNS et classe Ingress installée;
+- `KUBE_CONTEXT`, `EXPECTED_CLUSTER_SERVER`, `KUBE_CONFIG_B64`: cible du cluster et kubeconfig secret; `PRODUCTION_APPROVALS_CONFIGURED=true` uniquement après activation des réviseurs et restrictions de branche;
+- `API_SMOKE_URL` est facultatif.
+
+Le workflow injecte ces valeurs dans un rendu temporaire structuré, valide le rendu et les placeholders, puis valide le manifeste final côté serveur. Il ne dépend pas d'une ConfigMap d'application préexistante, ce qui permet un premier déploiement. L'empreinte de la configuration est ajoutée aux annotations du template de pod pour déclencher un rollout lors d'un changement. Les manifests versionnés restent inchangés.
+
 Créer préalablement les namespaces, l’accès à PostgreSQL, le schéma, les credentials, certificats et autorisations d’image. Dans chacun des deux namespaces, fournir:
 
-- `ambulink-api-config`: `DB_HOST` réel, `DB_PORT`, `DB_NAME`, `DB_SSLMODE=verify-full`, `DB_SSLROOTCERT=/etc/ssl/db-ca/ca.crt`;
 - `ambulink-db-secret`: clés `DB_USER` et `DB_PASSWORD`, rôle applicatif à privilèges minimaux;
 - `ambulink-db-ca`: clé `ca.crt` contenant l’autorité DB approuvée;
 - `ambulink-ghcr-pull`: secret docker-registry autorisé à tirer l’image GHCR privée.
 
-Production requiert aussi le Secret TLS `ambulink-api-tls`, DNS et une classe Ingress installée. HPA requiert Metrics Server. Pour accéder aux métriques applicatives, créer le Secret optionnel `ambulink-metrics-secret` avec `METRICS_TOKEN`; Prometheus doit envoyer `Authorization: Bearer ...` à `/metrics` à travers un réseau restreint et lire son token d’un Secret. Le endpoint répond 404 sans token. Les Secrets Kubernetes seuls ne sont pas un coffre externe; préférer un gestionnaire de secrets et le chiffrement au repos.
+Production requiert aussi le Secret TLS `ambulink-api-tls`, un DNS résolu et la classe Ingress configurée via `INGRESS_CLASS_NAME`. HPA requiert Metrics Server. Pour accéder aux métriques applicatives, créer le Secret optionnel `ambulink-metrics-secret` avec `METRICS_TOKEN`; Prometheus doit envoyer `Authorization: Bearer ...` à `/metrics` à travers un réseau restreint et lire son token d’un Secret. Le endpoint répond 404 sans token. Les Secrets Kubernetes seuls ne sont pas un coffre externe; préférer un gestionnaire de secrets et le chiffrement au repos.
 
 Le bootstrap SQL est à exécuter séparément avec une identité de migration contrôlée et TLS vérifié; `database/init.sql` n’est pas un outil de migration de production. Une CI verte n’exécute pas cette étape.
 

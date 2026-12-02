@@ -104,6 +104,8 @@ Les enregistrements contiennent `id`, `code`, `status`, `zone` et `created_at`. 
 - `.gitignore` et `.dockerignore` excluent les fichiers `.env*` locaux, caches, sauvegardes et fichiers sans utilité pour la construction. `.env.example` reste versionnable et fictif.
 - `PYTHON_IMAGE` est un argument global partagé par les deux étapes du Dockerfile. Son défaut actuel est `python:3.12-slim-trixie`, choisi comme candidat récent de la ligne Python 3.12. Ce choix reste provisoire: les scans comparatifs requis n'ont pas été exécutés dans l'environnement de travail.
 
+Les routes du registre restent volontairement sans authentification pour cette preuve de concept locale et ses données fictives. Avant toute exposition réelle, ajouter une authentification par fournisseur d'identité, autorisation RBAC, limitation de débit, HTTPS avec gestion des certificats, gestionnaire externe de secrets, accès Prometheus restreint, rôle PostgreSQL aux privilèges minimaux et NetworkPolicies après définition des flux réseau et confirmation du support CNI. Ces contrôles de production ne sont pas implémentés ici.
+
 Pour comparer les bases, auditer les dépendances et scanner les images (avec Docker Engine actif et Trivy installé):
 
 ```bash
@@ -128,9 +130,9 @@ $env:BASE_URL = 'http://127.0.0.1:8000'
 python -m unittest discover -s tests -v
 ```
 
-Le workflow CI configure un environnement Compose isolé, valide la configuration et les overlays, construit l'image API une fois, attend l'état sain des services, lance les tests HTTP et scanne les vulnérabilités critiques de l'image. Les résultats de chaque exécution sont consultables dans GitHub Actions; aucun workflow distant n'a été exécuté pour préparer ce dépôt.
+Le workflow CI configure un environnement Compose isolé, valide la configuration et les overlays avec Kubeconform strict (binaire précompilé, archive contrôlée par SHA-256), construit l'image API une fois, attend l'état sain des services et lance les tests HTTP. Il exerce aussi la liveness/readiness pendant un arrêt DB, vérifie la reprise et la persistance, compare les niveaux CRITICAL/HIGH des images de base Python Bookworm/Trixie, de l'image API finale et de PostgreSQL, conserve les portes CRITICAL pour l'API et PostgreSQL et publie les nombres avec/sans correctif dans le résumé. Les tailles des images sont également reportées. Il téléverse l'image exacte testée et tente toujours le nettoyage. Les résultats doivent être lus dans chaque exécution GitHub Actions; les scans ne sont pas déclarés propres sans résultat réel.
 
-Le workflow CD est configuré pour publier l'artefact testé vers GHCR après une CI réussie sur `main` ou un tag de version. Le déploiement Kubernetes est manuel (`workflow_dispatch`) et exige des environnements protégés ainsi que des prérequis externes. La configuration ne prouve ni publication ni déploiement effectif.
+Le workflow CD publie l'artefact testé vers GHCR après une CI réussie issue d'un push de confiance sur `main` ou un tag sémantique de version; il ne reconstruit pas l'image. Le déploiement Kubernetes est manuel (`workflow_dispatch`), résout la référence publiée en digest, et injecte les variables non sensibles de l'environnement dans un rendu temporaire Kustomize avec patches JSON structurés. Les secrets, TLS, DB et configuration ingress sont validés avant application. Promouvoir le même digest après validation staging vers production. Les protections GitHub Environment et les prérequis de cluster sont nécessaires; la configuration ne prouve ni publication ni déploiement effectif.
 
 ## Kubernetes
 
@@ -138,15 +140,19 @@ Le workflow CD est configuré pour publier l'artefact testé vers GHCR après un
 
 Les manifests sont une référence d'architecture. Aucun cluster cloud n'a été provisionné; le serveur API, l'Ingress, le stockage DB, le CNI et Metrics Server n'ont pas été validés en conditions réelles.
 
+La validation Kubernetes utilise Kubeconform v0.8.0 précompilé pour Windows x64 et Linux x86_64; Go n'est pas requis. Téléchargez l'archive correspondante depuis la [release officielle](https://github.com/yannh/kubeconform/releases/tag/v0.8.0), vérifiez son SHA-256 avant extraction, puis suivez les commandes d'installation du [guide Kubernetes](k8s/README.md). La CI vérifie l'archive Linux AMD64 à l'aide du fichier officiel `CHECKSUMS` avant de lancer la validation stricte.
+
 ## Sauvegarde et restauration
 
-Les scripts Bash `scripts/backup.sh` et `scripts/restore.sh` utilisent `pg_dump` et `pg_restore` dans le conteneur PostgreSQL. Ils sont des aides locales, pas une stratégie de sauvegarde gérée: stocker les sauvegardes hors machine, définir chiffrement et rétention, puis tester la restauration. Le script de restauration demande une confirmation et peut remplacer les objets du dump dans la base configurée. Voir aussi le [plan de déploiement](docs/deployment-plan.md) pour les objectifs RPO/RTO proposés.
+Les scripts Bash `scripts/backup.sh` et `scripts/restore.sh` utilisent `pg_dump` et `pg_restore` dans le conteneur PostgreSQL. Les restaurations vérifient d'abord l'archive, demandent une confirmation explicite et utilisent `--single-transaction` pour annuler les changements en cas d'erreur ordinaire. La transaction ne protège pas contre une panne de serveur ou une perte de connexion pendant le commit; les objets absents du dump peuvent aussi subsister. Ces scripts locaux ne remplacent pas une stratégie de sauvegarde gérée: stocker les sauvegardes hors machine, définir chiffrement et rétention, puis tester la restauration. Voir aussi le [plan de déploiement](docs/deployment-plan.md) pour les objectifs RPO/RTO proposés.
 
 ## État, validations et limites
 
 - **Implémenté dans les fichiers:** API, initialisation SQL fictive, Compose, Dockerfile multi-stage, tests d'intégration, scripts, manifests Kustomize, workflows CI/CD et documentation.
-- **Validation disponible dans cette session:** `docker compose config --quiet`, l'analyse syntaxique Python, les rendus Kustomize staging/production, le contrôle statique des `FROM` paramétrés et `git diff --check` ont réussi. Le rendu Kustomize a nécessité un accès de lecture élevé; Kubeconform n'est pas installé.
-- **Non exécuté:** Docker build, démarrage/health check Compose, tests d'intégration, Kubeconform, scans Trivy/Docker Scout, CI/CD distante, tests de performance et restauration. Docker CLI existe, mais le daemon Docker n'était pas accessible; Trivy n'était pas installé.
+- **Validation locale de cette correction:** SHA-256 du manifeste officiel `CHECKSUMS` vérifié contre le digest publié par GitHub; ZIP Windows officiel vérifié; rendu Kustomize temporaire configuré pour staging et production et validation Kubeconform strict 1.31 réussis (4 et 7 ressources valides). `py_compile` du générateur de patches réussi.
+- **Non exécuté localement:** build et démarrage Compose, tests d'intégration/résilience, scans Trivy et restauration, car le daemon Docker/Trivy ne sont pas disponibles dans l'environnement. Le dry-run serveur Kubernetes et un déploiement réel nécessitent les clusters et variables de l'environnement.
+- **Résultats sécurité:** aucun décompte actuel de vulnérabilités ou taille d'image n'est disponible; CI publiera les compteurs CRITICAL/HIGH avec disponibilité des correctifs pour l'image API testée et PostgreSQL. Le choix Trixie reste à confirmer par comparaison réelle avec Bookworm.
+- **Actions distantes:** CI/CD et publication GHCR restent à vérifier après push. Aucune exécution distante ne doit être considérée réussie avant consultation de ses logs et résumés.
 - **Vulnérabilités:** le résultat de 19 vulnérabilités HIGH dans Bookworm a été rapporté précédemment par Docker DX, mais n'a pas pu être reproduit ici. Aucun décompte comparable pour Trixie, l'image API finale ou PostgreSQL n'est disponible; la sélection de Trixie doit donc être confirmée par scan.
 - **À valider avant usage réel:** versions/digests d'images, audit complet des dépendances transitives, résultats de scan, capacités du cluster, TLS/secrets, sauvegarde/restauration et charge attendue. Les hypothèses de disponibilité et de performance ne sont pas mesurées.
 

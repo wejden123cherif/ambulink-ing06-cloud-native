@@ -48,19 +48,40 @@ jobs:
       - name: Validate Compose configuration
         run: docker compose config --quiet
 
-      - name: Set up Go for Kubeconform
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: "1.24.x"
-
-      - name: Render and schema-validate Kubernetes overlays
+      - name: Install Kubeconform v0.8.0
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/k8s-rendered" "$RUNNER_TEMP/bin"
+          archive=kubeconform-linux-amd64.tar.gz
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl --fail --location --silent --show-error \
+            "https://github.com/yannh/kubeconform/releases/download/v0.8.0/$archive" \
+            --output "$RUNNER_TEMP/$archive"
+          curl --fail --location --silent --show-error \
+            https://github.com/yannh/kubeconform/releases/download/v0.8.0/CHECKSUMS \
+            --output "$RUNNER_TEMP/kubeconform-CHECKSUMS"
+          echo '235fc6d8801ca0b6dba3ff3d49b8751e27c7ec92f4414fe052b283ec50cca0af  kubeconform-CHECKSUMS' \
+            | (cd "$RUNNER_TEMP" && sha256sum --check --status)
+          grep -E "^[[:xdigit:]]{64}[[:space:]]+\*?$archive$" \
+            "$RUNNER_TEMP/kubeconform-CHECKSUMS" > "$RUNNER_TEMP/kubeconform.sha256"
+          test -s "$RUNNER_TEMP/kubeconform.sha256"
+          (cd "$RUNNER_TEMP" && sha256sum --check kubeconform.sha256)
+          tar -tzf "$RUNNER_TEMP/$archive" | grep -Fx kubeconform
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/bin" kubeconform
+          chmod 0755 "$RUNNER_TEMP/bin/kubeconform"
+          "$RUNNER_TEMP/bin/kubeconform" -v
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Render Kubernetes overlays
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/k8s-rendered"
           kubectl kustomize k8s/overlays/staging > "$RUNNER_TEMP/k8s-rendered/staging.yaml"
           kubectl kustomize k8s/overlays/production > "$RUNNER_TEMP/k8s-rendered/production.yaml"
-          GOBIN="$RUNNER_TEMP/bin" go install github.com/yannh/kubeconform/cmd/kubeconform@v0.8.0
-          "$RUNNER_TEMP/bin/kubeconform" -strict -summary -kubernetes-version 1.31.0 \
+
+      - name: Validate Kubernetes schemas
+        run: |
+          set -euo pipefail
+          kubeconform -strict -summary -kubernetes-version 1.31.0 \
             "$RUNNER_TEMP/k8s-rendered/staging.yaml" \
             "$RUNNER_TEMP/k8s-rendered/production.yaml"
 
@@ -76,6 +97,61 @@ jobs:
       - name: Run HTTP integration tests
         run: python -m unittest discover -s tests -v
 
+      - name: Verify database outage recovery and persistence
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import urllib.request
+          base = os.environ["BASE_URL"].rstrip("/")
+          payload = json.dumps({"code": "AMB-CI-RECOVERY", "status": "available", "zone": "CI Fictional Zone"}).encode()
+          request = urllib.request.Request(base + "/ambulances", data=payload, headers={"Content-Type": "application/json"}, method="POST")
+          with urllib.request.urlopen(request, timeout=10) as response:
+              assert response.status == 201
+          PY
+          docker compose stop db
+          restart_db() { docker compose start db >/dev/null; }
+          trap restart_db EXIT
+          for attempt in $(seq 1 20); do
+            live_code="$(curl --silent --output /dev/null --write-out '%{http_code}' --connect-timeout 2 --max-time 7 "$BASE_URL/health/live" || true)"
+            ready_code="$(curl --silent --output /dev/null --write-out '%{http_code}' --connect-timeout 2 --max-time 7 "$BASE_URL/health/ready" || true)"
+            [[ "$live_code" == 200 && "$ready_code" == 503 ]] && break
+            sleep 1
+          done
+          [[ "$live_code" == 200 && "$ready_code" == 503 ]] || { echo "Expected liveness 200 and readiness 503 during database outage" >&2; exit 1; }
+          docker compose start db >/dev/null
+          wait_ready() {
+            for attempt in $(seq 1 40); do
+              code="$(curl --silent --output /dev/null --write-out '%{http_code}' --connect-timeout 2 --max-time 7 "$BASE_URL/health/ready" || true)"
+              [[ "$code" == 200 ]] && return 0
+              sleep 1
+            done
+            echo "Readiness did not recover within the bounded retry window" >&2
+            return 1
+          }
+          wait_ready
+          docker compose up --detach --no-build --force-recreate --wait --wait-timeout 120 db >/dev/null
+          wait_ready
+          python - <<'PY'
+          import json
+          import os
+          import urllib.request
+          with urllib.request.urlopen(os.environ["BASE_URL"].rstrip("/") + "/ambulances", timeout=10) as response:
+              records = json.load(response)
+          assert "AMB-CI-RECOVERY" in {record["code"] for record in records}, "record did not persist across database restart"
+          PY
+          trap - EXIT
+
+      - name: Scan PostgreSQL image for critical vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: postgres:16-alpine
+          scanners: vuln
+          severity: CRITICAL
+          exit-code: "1"
+
       - name: Scan API image for critical vulnerabilities
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -85,10 +161,88 @@ jobs:
           severity: CRITICAL
           exit-code: "1"
 
+      - name: Report API HIGH and CRITICAL vulnerabilities
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ambulink-api:0.1.0
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          format: json
+          output: ${{ runner.temp }}/trivy-api.json
+          exit-code: "0"
+
+      - name: Report PostgreSQL HIGH and CRITICAL vulnerabilities
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: postgres:16-alpine
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          format: json
+          output: ${{ runner.temp }}/trivy-postgres.json
+          exit-code: "0"
+
+      - name: Compare Python Bookworm base vulnerabilities
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: python:3.12-slim-bookworm
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          format: json
+          output: ${{ runner.temp }}/trivy-bookworm.json
+          exit-code: "0"
+
+      - name: Compare Python Trixie base vulnerabilities
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: python:3.12-slim-trixie
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          format: json
+          output: ${{ runner.temp }}/trivy-trixie.json
+          exit-code: "0"
+
+      - name: Summarize vulnerability fix availability
+        if: always()
+        run: |
+          python - "${{ runner.temp }}/trivy-api.json" "${{ runner.temp }}/trivy-postgres.json" "${{ runner.temp }}/trivy-bookworm.json" "${{ runner.temp }}/trivy-trixie.json" <<'PY'
+          import json
+          import os
+          import sys
+          summary = ["### Vulnerability scan summary", "", "| Image | Severity | Fixed | Unfixed |", "|---|---:|---:|---:|"]
+          for path in sys.argv[1:]:
+              with open(path, encoding="utf-8") as report_file:
+                  report = json.load(report_file)
+              image = {
+                  "trivy-api.json": "AmbuLink API",
+                  "trivy-postgres.json": "PostgreSQL",
+                  "trivy-bookworm.json": "Python 3.12 Bookworm",
+                  "trivy-trixie.json": "Python 3.12 Trixie",
+              }[path.rsplit("/", 1)[-1]]
+              findings = [finding for result in report.get("Results", []) or [] for finding in result.get("Vulnerabilities") or []]
+              for severity in ("CRITICAL", "HIGH"):
+                  matching = [finding for finding in findings if finding.get("Severity") == severity]
+                  fixed = sum(bool(finding.get("FixedVersion")) for finding in matching)
+                  summary.append(f"| {image} | {severity} | {fixed} | {len(matching) - fixed} |")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
+              output.write("\n".join(summary) + "\n")
+          print("\n".join(summary))
+          PY
+
       - name: Report image size and container resource use
         if: always()
         run: |
           docker image inspect ambulink-api:0.1.0 --format 'API image size: {{.Size}} bytes' || true
+          docker image inspect python:3.12-slim-bookworm --format 'Python Bookworm image size: {{.Size}} bytes' || true
+          docker image inspect python:3.12-slim-trixie --format 'Python Trixie image size: {{.Size}} bytes' || true
+          docker image inspect postgres:16-alpine --format 'PostgreSQL image size: {{.Size}} bytes' || true
           docker compose stats --no-stream || true
 
       - name: Save the tested image for trusted publish runs

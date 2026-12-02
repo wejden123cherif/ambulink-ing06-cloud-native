@@ -52,6 +52,16 @@ class AmbulanceApiIntegrationTests(unittest.TestCase):
         with response:
             self.assertEqual(response.status, 404)
 
+        request = urllib.request.Request(
+            f"{BASE_URL}/metrics", headers={"Authorization": "Bearer invalid-ci-token"}
+        )
+        try:
+            response = urllib.request.urlopen(request, timeout=10)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            self.assertEqual(response.status, 404)
+
         token = os.environ.get("METRICS_TOKEN")
         if token:
             request = urllib.request.Request(

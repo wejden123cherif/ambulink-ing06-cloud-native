@@ -58,7 +58,7 @@ PostgreSQL managé à haute disponibilité et le pooling de connexions sont prop
 
 La supervision cible s'appuie sur Prometheus, Grafana et la centralisation des logs. L'API fournit des sondes de santé et des métriques protégées. Les indicateurs prioritaires sont la disponibilité, la latence p95, les erreurs HTTP et la saturation des ressources et connexions PostgreSQL.
 
-Les objectifs initiaux proposés sont une disponibilité de 99,9 %, une latence p95 inférieure à 300 ms et un taux d'erreurs serveur inférieur à 1 %. La sécurité repose sur les conteneurs non-root, le moindre privilège, la segmentation réseau, RBAC et l'analyse des vulnérabilités avec Trivy.
+Les objectifs initiaux proposés sont une disponibilité de 99,9 %, une latence p95 inférieure à 300 ms et un taux d'erreurs serveur inférieur à 1 %. La sécurité repose sur les conteneurs non-root, le moindre privilège, la segmentation réseau, RBAC et l'analyse des vulnérabilités avec Trivy. Avant toute exposition réelle du registre, prévoir authentification via un fournisseur d'identité, autorisation RBAC, limitation de débit, HTTPS et gestion des certificats, gestion externe des secrets, rôle PostgreSQL minimal et accès Prometheus restreint. Définir les flux réseau et le support CNI avant d'ajouter des NetworkPolicies. Ces contrôles ne sont pas implémentés dans la preuve de concept.
 
 ### 04 — Sauvegardes et reprise d'activité
 

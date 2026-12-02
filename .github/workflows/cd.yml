@@ -99,6 +99,13 @@ jobs:
       KUBE_CONTEXT: ${{ vars.KUBE_CONTEXT }}
       EXPECTED_CLUSTER_SERVER: ${{ vars.EXPECTED_CLUSTER_SERVER }}
       API_SMOKE_URL: ${{ vars.API_SMOKE_URL }}
+      DB_HOST: ${{ vars.DB_HOST }}
+      DB_PORT: ${{ vars.DB_PORT }}
+      DB_NAME: ${{ vars.DB_NAME }}
+      DB_SSLMODE: ${{ vars.DB_SSLMODE }}
+      DB_SSLROOTCERT: ${{ vars.DB_SSLROOTCERT }}
+      INGRESS_HOST: ${{ vars.INGRESS_HOST }}
+      INGRESS_CLASS_NAME: ${{ vars.INGRESS_CLASS_NAME }}
       TARGET: ${{ inputs.target }}
       IMAGE_INPUT: ${{ inputs.image_ref }}
       GH_OWNER: ${{ github.repository_owner }}
@@ -169,11 +176,6 @@ jobs:
           pull_secret_type="$(kubectl -n "$K8S_NAMESPACE" get secret ambulink-ghcr-pull -o jsonpath='{.type}')"
           pull_secret_data="$(kubectl -n "$K8S_NAMESPACE" get secret ambulink-ghcr-pull -o jsonpath='{.data.\.dockerconfigjson}')"
           [[ -n "$db_user_data" && -n "$db_password_data" && -n "$ca_data" && "$pull_secret_type" == "kubernetes.io/dockerconfigjson" && -n "$pull_secret_data" ]] || { echo "Database credentials, CA certificate, or GHCR pull secret data is missing or malformed" >&2; exit 1; }
-          db_host="$(kubectl -n "$K8S_NAMESPACE" get configmap ambulink-api-config -o jsonpath='{.data.DB_HOST}')"
-          db_sslmode="$(kubectl -n "$K8S_NAMESPACE" get configmap ambulink-api-config -o jsonpath='{.data.DB_SSLMODE}')"
-          db_ca_path="$(kubectl -n "$K8S_NAMESPACE" get configmap ambulink-api-config -o jsonpath='{.data.DB_SSLROOTCERT}')"
-          [[ -n "$db_host" && "$db_host" != *example.invalid* ]] || { echo "Replace the database endpoint placeholder before deployment" >&2; exit 1; }
-          [[ "$db_sslmode" == "verify-full" && "$db_ca_path" == "/etc/ssl/db-ca/ca.crt" ]] || { echo "Database TLS verification configuration is missing or unsafe" >&2; exit 1; }
           if [[ "$TARGET" == "production" ]]; then
             tls_type="$(kubectl -n "$K8S_NAMESPACE" get secret ambulink-api-tls -o jsonpath='{.type}')"
             tls_cert="$(kubectl -n "$K8S_NAMESPACE" get secret ambulink-api-tls -o jsonpath='{.data.tls\.crt}')"
@@ -182,25 +184,47 @@ jobs:
             kubectl get --raw /apis/metrics.k8s.io/v1beta1/nodes >/dev/null
           fi
 
-      - name: Render overlay with the requested immutable image
+      - name: Render overlay with environment configuration and immutable image
         run: |
           set -euo pipefail
-          kubectl kustomize "$K8S_OVERLAY" | python -c 'import os,sys; source=sys.stdin.read(); marker="ghcr.io/replace-me/ambulink-api:0.0.0"; count=source.count(marker); assert count == 1, f"expected one image marker, found {count}"; sys.stdout.write(source.replace(marker, os.environ["FULL_IMAGE"]))' > "$RUNNER_TEMP/ambulink.yaml"
+          cp -a k8s "$RUNNER_TEMP/k8s"
+          temp_overlay="$RUNNER_TEMP/$K8S_OVERLAY"
+          python scripts/prepare_k8s_patches.py "$temp_overlay"
+          python - "$temp_overlay/kustomization.yaml" "$TARGET" <<'PY'
+          from pathlib import Path
+          import sys
+          path = Path(sys.argv[1])
+          target = sys.argv[2]
+          source = path.read_text(encoding="utf-8")
+          marker = "  - path: configmap-patch.yaml\n"
+          if source.count(marker) != 1:
+              raise SystemExit("Expected one ConfigMap patch in temporary Kustomize overlay")
+          patches = "  - path: runtime-config-patch.json\n  - path: runtime-deployment-patch.json\n"
+          if target == "production":
+              patches += ("  - path: runtime-ingress-patch.json\n"
+                          "    target:\n"
+                          "      group: networking.k8s.io\n"
+                          "      version: v1\n"
+                          "      kind: Ingress\n"
+                          "      name: ambulink-api\n")
+          path.write_text(source.replace(marker, marker + patches, 1), encoding="utf-8")
+          PY
+          kubectl kustomize "$temp_overlay" > "$RUNNER_TEMP/ambulink.yaml"
           grep -F "image: $FULL_IMAGE" "$RUNNER_TEMP/ambulink.yaml" >/dev/null
-          if [[ "$TARGET" == "production" ]]; then
-            if grep -Eq 'replace-with-installed-ingress-class|api\.ambulink\.example' "$RUNNER_TEMP/ambulink.yaml"; then
-              echo "Replace the production Ingress class and example host before deployment" >&2
-              exit 1
-            fi
-            ingress_class="$(awk '/ingressClassName:/ {print $2; exit}' "$RUNNER_TEMP/ambulink.yaml")"
-            [[ -n "$ingress_class" ]] || { echo "Production Ingress class is missing" >&2; exit 1; }
-            kubectl get ingressclass "$ingress_class" >/dev/null
+          if grep -Eq 'replace-with-installed-ingress-class|api\.ambulink\.example|replace-with-managed-postgres-endpoint\.example\.invalid' "$RUNNER_TEMP/ambulink.yaml"; then
+            echo "Rendered manifests contain an unresolved infrastructure placeholder" >&2
+            exit 1
           fi
+          if [[ "$TARGET" == "production" ]]; then
+            grep -F "ingressClassName: $INGRESS_CLASS_NAME" "$RUNNER_TEMP/ambulink.yaml" >/dev/null
+            grep -F "host: $INGRESS_HOST" "$RUNNER_TEMP/ambulink.yaml" >/dev/null
+            kubectl get ingressclass "$INGRESS_CLASS_NAME" >/dev/null
+          fi
+          kubectl apply --dry-run=server -f "$RUNNER_TEMP/ambulink.yaml"
 
       - name: Apply and wait for API rollout
         run: |
           set -euo pipefail
-          kubectl apply --dry-run=server -f "$RUNNER_TEMP/ambulink.yaml"
           kubectl apply -f "$RUNNER_TEMP/ambulink.yaml"
           kubectl -n "$K8S_NAMESPACE" rollout status deployment/ambulink-api --timeout=180s
 
