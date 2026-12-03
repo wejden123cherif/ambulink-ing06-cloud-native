@@ -95,7 +95,6 @@ jobs:
       contents: read
       packages: read
     env:
-      KUBECONFIG: ${{ runner.temp }}/ambulink-kubeconfig
       KUBE_CONTEXT: ${{ vars.KUBE_CONTEXT }}
       EXPECTED_CLUSTER_SERVER: ${{ vars.EXPECTED_CLUSTER_SERVER }}
       API_SMOKE_URL: ${{ vars.API_SMOKE_URL }}
@@ -115,6 +114,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Validate target and image reference
+        env:
+          KUBECONFIG: ${{ runner.temp }}/ambulink-kubeconfig
         run: |
           set -euo pipefail
           [[ "$TARGET" == "staging" || "$TARGET" == "production" ]] || { echo "Unsupported environment" >&2; exit 1; }
@@ -131,6 +132,7 @@ jobs:
             exit 1
           fi
           echo "IMAGE_CANDIDATE=$image" >> "$GITHUB_ENV"
+          echo "KUBECONFIG=$KUBECONFIG" >> "$GITHUB_ENV"
           echo "K8S_NAMESPACE=ambulink-$TARGET" >> "$GITHUB_ENV"
           echo "K8S_OVERLAY=k8s/overlays/$TARGET" >> "$GITHUB_ENV"
 
