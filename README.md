@@ -160,6 +160,19 @@ Le workflow CD publie l'artefact testé vers GHCR après une CI réussie issue d
 
 Le run CD [46961244699](https://github.com/wejden123cherif/ambulink-ing06-cloud-native/actions/runs/46961244699), sur `886b156`, a échoué avant la création de jobs. L'API Actions confirme zéro job et zéro check run/annotation pour cette exécution; l'endpoint de logs renvoie 404. La validation locale avec actionlint v1.7.12 a isolé la cause de validation: `runner.temp` était référencé dans `jobs.deploy.env`, où le contexte `runner` est interdit. Le chemin du kubeconfig est maintenant défini au niveau d'une étape, puis transmis aux suivantes par `GITHUB_ENV`. Les références d'actions épinglées dans CI/CD ont été vérifiées comme des commits existants du dépôt amont. L'actionlint doit rester sans erreur avant toute publication.
 
+La correction a été poussée sur `main` dans `346be8f`. [CI](https://github.com/wejden123cherif/ambulink-ing06-cloud-native/actions/runs/47120547908) a réussi: les 7 tests HTTP, la validation Kubeconform, la récupération/persistance DB, la restauration et les scans Trivy complets se sont terminés sans erreur; la porte zéro CRITICAL est passée. [CD](https://github.com/wejden123cherif/ambulink-ing06-cloud-native/actions/runs/47120914750) a ensuite exécuté `publish` avec succès à partir de l'artefact `tested-api-image` du run CI `47120547908`; `deploy` a été ignoré, comme attendu pour un push.
+
+L'image testée est publiée sous `ghcr.io/wejden123cherif/ambulink-api:sha-346be8f4152efe34d68d3595478278eed391387b`, digest immuable `ghcr.io/wejden123cherif/ambulink-api@sha256:075e8ff10117ac23cc4ad2fcfa7329d84f177c1e61cac7c771a090300d60f593`. Le push Docker vers GHCR a retourné ce digest. Tailles observées sur le runner CI: API 57 440 427 octets; PostgreSQL 115 278 607 octets. Derniers résultats Trivy (corrigibles / sans correctif):
+
+| Image du run CI `47120547908` | Critical | High | Medium | Low | Unknown |
+|---|---:|---:|---:|---:|---:|
+| AmbuLink API | 0 (0 / 0) | 57 (4 / 53) | 96 (13 / 83) | 89 (5 / 84) | 9 (0 / 9) |
+| PostgreSQL dérivée | 0 (0 / 0) | 14 (14 / 0) | 15 (15 / 0) | 11 (11 / 0) | 0 (0 / 0) |
+| Python 3.12 Bookworm | 2 (0 / 2) | 100 (6 / 94) | 162 (10 / 152) | 121 (1 / 120) | 9 (0 / 9) |
+| Python 3.12 Trixie | 0 (0 / 0) | 54 (1 / 53) | 88 (5 / 83) | 87 (3 / 84) | 9 (0 / 9) |
+
+La comparaison CI confirme le choix de Trixie: mêmes Python 3.12 et variantes slim, aucun Critical détecté contre deux non corrigibles sur Bookworm, et moins de vulnérabilités High/Medium; le pipeline fonctionne avec cette base. Les comptes restent liés à la base Trivy et au digest analysé et peuvent changer. Une publication vérifiée n'est pas un déploiement Kubernetes: aucun cluster n'a été ciblé. Les environnements GitHub, protections de tags `v*.*.*`, approbation de production, secrets/variables, base TLS et secret de pull GHCR dans chaque namespace doivent être préparés avant un déploiement manuel.
+
 ## Kubernetes
 
 `k8s/base` contient le Deployment et le Service; `k8s/overlays/staging` et `k8s/overlays/production` personnalisent les environnements. La production ajoute HPA (2–10 réplicas, cible CPU 70 %), PDB et Ingress TLS. Les conteneurs ont des sondes, limites de ressources, contexte non-root, racine en lecture seule et capacités supprimées. PostgreSQL est externe. Voir le [guide Kubernetes](k8s/README.md) pour les placeholders, prérequis, contrôles et commandes de rendu.
